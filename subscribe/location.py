@@ -31,7 +31,7 @@ class ProxyInfo:
 
     name: str = ""
     country: str = ""
-    is_residential: bool = False
+    ip_type: str = ""
 
 
 @dataclass
@@ -712,7 +712,14 @@ def generate_mihomo_config(proxies: list[dict]) -> tuple[dict, dict]:
     return config, records
 
 
-def make_proxy_request(port: int, url: str, max_retries: int = 5, timeout: int = 10) -> tuple[bool, dict]:
+def make_proxy_request(
+    port: int,
+    url: str,
+    max_retries: int = 5,
+    timeout: int = 10,
+    headers: dict = None,
+    deserialize: bool = True,
+) -> tuple[bool, dict]:
     """
     Make an HTTP request through a proxy and return the response
 
@@ -721,6 +728,7 @@ def make_proxy_request(port: int, url: str, max_retries: int = 5, timeout: int =
         url: The URL to request
         max_retries: Maximum number of retry attempts
         timeout: Timeout for the request in seconds
+
 
     Returns:
         A tuple of (success, data) where:
@@ -740,14 +748,17 @@ def make_proxy_request(port: int, url: str, max_retries: int = 5, timeout: int =
 
     # Build opener with proxy handler
     opener = urllib.request.build_opener(proxy_handler)
-    opener.addheaders = [
-        ("User-Agent", utils.USER_AGENT),
-        ("Accept", "application/json"),
-        ("Connection", "close"),
-    ]
+    if headers and isinstance(headers, dict):
+        opener.addheaders = [(k, v) for k, v in headers.items() if k]
+    else:
+        opener.addheaders = [
+            ("User-Agent", utils.USER_AGENT),
+            ("Accept", "application/json"),
+            ("Connection", "close"),
+        ]
 
     # Try to get response with retry and backoff
-    attempt, success, data = 0, False, {}
+    attempt, success, data = 0, False, None
     while not success and attempt < max(max_retries, 1):
         try:
             # Random sleep to avoid being blocked by the API (increasing with each retry)
@@ -759,7 +770,7 @@ def make_proxy_request(port: int, url: str, max_retries: int = 5, timeout: int =
             response = opener.open(url, timeout=timeout)
             if response.getcode() == 200:
                 content = response.read().decode("utf-8")
-                data = json.loads(content)
+                data = json.loads(content) if deserialize else content
                 success = True
         except Exception as e:
             logger.warning(f"Attempt {attempt+1} failed to request {url} through proxy port {port}: {str(e)}")
@@ -793,8 +804,7 @@ LOCATION_API_SERVICES = [
     {"url": "https://ipinfo.io", "country_key": "country"},
     {"url": "https://ipapi.co/json/", "country_key": "country_code"},
     {"url": "https://ipwho.is", "country_key": "country_code"},
-    {"url": "https://freeipapi.com/api/json", "country_key": "countryCode"},
-    {"url": "https://api.country.is", "country_key": "country"},
+    {"url": "https://free.freeipapi.com/api/json", "country_key": "countryCode"},
     {"url": "https://api.ip.sb/geoip", "country_key": "country_code"},
 ]
 
@@ -807,18 +817,103 @@ def random_delay(min_delay: float = 0.01, max_delay: float = 0.5):
     time.sleep(random.uniform(min_delay, max_delay))
 
 
-def check_residential(proxy: dict, port: int, api_key: str = "") -> ProxyQueryResult:
+def check_residential(proxy: dict, port: int, api_key: str = "", ip_library: str = "iplark") -> ProxyQueryResult:
     """
-    Check if a proxy is residential by making a request to ipapi.is through it
+    Check if a proxy is residential by making a request through it
 
     Args:
         proxy: The proxy information dict
         port: The port of the proxy
         api_key: Optional API key for ipapi.is. Uses free tier if not provided
+        ip_library: IP query provider, supported: iplark/ipinfo/ipapi (default: iplark)
 
     Returns:
         ProxyQueryResult: Complete proxy query result
     """
+
+    def _get_provider(library: str) -> str:
+        providers = set(["iplark", "ipinfo", "ipapi"])
+        name = utils.trim(library).lower()
+        if name in providers:
+            return name
+
+        if name:
+            logger.warning(f"Unsupported ip library: {name}, fallback to iplark")
+
+        return "iplark"
+
+    def _get_ipapi_url(key: str = "") -> str:
+        url, key = "https://api.ipapi.is", utils.trim(key)
+        if key:
+            url += f"?key={key}"
+        return url
+
+    def _get_ipinfo_url(port: int, name: str) -> str:
+        # First, get the IP address
+        success, content = make_proxy_request(
+            port=port,
+            url="https://ipinfo.io/ip",
+            max_retries=2,
+            timeout=15,
+            deserialize=False,
+        )
+        if not success or not content:
+            logger.warning(f"Failed to get IP from ipinfo.io for proxy {name}")
+            return ""
+
+        # Extract IP from response
+        ip = utils.trim(content)
+        if not ip:
+            logger.warning(f"Invalid IP address from ipinfo.io for proxy {name}")
+            return ""
+
+        # Now get detailed information using the IP
+        return f"https://ipinfo.io/widget/demo/{ip}"
+
+    def _get_iplark_url() -> str:
+        return "https://iplark.com/ipapi/public/ipinfo"
+
+    def _build_query_url(provider: str, port: int, name: str, api_key: str) -> tuple[str, str]:
+        if provider == "ipinfo":
+            url = _get_ipinfo_url(port=port, name=name)
+            if url:
+                return url, provider
+
+            logger.warning(f"Fallback to ipapi for proxy {name} because ipinfo URL generation failed")
+            return _get_ipapi_url(key=api_key), "ipapi"
+
+        if provider == "ipapi":
+            return _get_ipapi_url(key=api_key), provider
+
+        return _get_iplark_url(), "iplark"
+
+    def _extract_provider_data(provider: str, response: dict) -> tuple[dict, str, str, str]:
+        data, country_code, company_type, asn_type = {}, "", "", ""
+
+        if provider == "ipinfo":
+            data = response.get("data", {}) if isinstance(response, dict) else {}
+            country_code = data.get("country", "")
+            company_type = data.get("company", {}).get("type", "")
+            asn_type = data.get("asn", {}).get("type", "")
+        elif provider == "ipapi":
+            data = response if isinstance(response, dict) else {}
+            country_code = data.get("location", {}).get("country_code", "")
+            company_type = data.get("company", {}).get("type", "")
+            asn_type = data.get("asn", {}).get("type", "")
+        else:
+            data = response if isinstance(response, dict) else {}
+
+            country_code = data.get("country_code", "")
+            node_type = utils.trim(data.get("type", "")).lower()
+            if node_type == "isp":
+                company_type, asn_type = "isp", "isp"
+            elif node_type == "business":
+                company_type, asn_type = "business", "business"
+            else:
+                company_type, asn_type = "hosting", "hosting"
+
+        return data, utils.trim(country_code).upper(), utils.trim(company_type).lower(), utils.trim(asn_type).lower()
+
     name = proxy.get("name", "")
     result = ProxyInfo(name=name)
 
@@ -830,36 +925,38 @@ def check_residential(proxy: dict, port: int, api_key: str = "") -> ProxyQueryRe
     random_delay()
 
     try:
-        # Construct API URL with or without API key
-        api_url = "https://api.ipapi.is"
-        if api_key and api_key.strip():
-            api_url += f"?key={api_key.strip()}"
-            logger.debug(f"Using ipapi.is with API key for proxy {name}")
-        else:
-            logger.debug(f"Using ipapi.is free tier for proxy {name}")
+        url, provider = _build_query_url(provider=_get_provider(ip_library), port=port, name=name, api_key=api_key)
+        if not url:
+            logger.warning(f"Failed to build query URL for proxy {name} with ip-library: {provider}")
+            return ProxyQueryResult(proxy=proxy, result=result, success=False)
 
-        # Call ipapi.is API through the proxy
-        success, data = make_proxy_request(port=port, url=api_url, max_retries=2, timeout=12)
+        # Call API for IP information through the proxy
+        success, response = make_proxy_request(port=port, url=url, max_retries=2, timeout=12)
 
+        # Parse data from response
         if success:
             try:
-                # Extract data from ipapi.is response
-                country_code = data.get("location", {}).get("country_code", "")
-                result.country = ISO_TO_CHINESE.get(country_code, "") if country_code else ""
+                data, country_code, company_type, asn_type = _extract_provider_data(provider, response)
 
-                company_type = data.get("company", {}).get("type", "")
-                asn_type = data.get("asn", {}).get("type", "")
+                if country_code:
+                    result.country = ISO_TO_CHINESE.get(country_code, "")
+
+                if not result.country:
+                    result.country = utils.trim(data.get("country_zh", "") or data.get("country", ""))
 
                 # Check if it's residential (both company and asn type should be "isp")
-                result.is_residential = company_type == "isp" and asn_type == "isp"
+                if company_type == "isp" and asn_type == "isp":
+                    result.ip_type = "isp"
+                elif company_type in ["business", "isp"] and asn_type in ["business", "isp"]:
+                    result.ip_type = "business"
 
             except Exception as e:
-                logger.error(f"Error parsing ipapi.is response for proxy {name}: {str(e)}")
+                logger.error(f"Error parsing {url} response for proxy {name}: {str(e)}")
         else:
-            logger.warning(f"Failed to query ipapi.is for proxy {name}")
+            logger.warning(f"Failed to query {url} for proxy {name}")
 
         # Determine if query was successful
-        flag = result.country != "" or result.is_residential
+        flag = result.country != "" or result.ip_type != ""
         return ProxyQueryResult(proxy=proxy, result=result, success=flag)
 
     except Exception as e:
@@ -1080,8 +1177,10 @@ def process_query_results(results: list[ProxyQueryResult], strategy: str) -> tup
             if strategy == "residential":
                 # Residential IP check strategy
                 name = item.result.country
-                if item.result.is_residential:
+                if item.result.ip_type == "isp":
                     name += "家宽"
+                elif item.result.ip_type == "business":
+                    name += "商宽"
 
                 proxy["name"] = name
                 successes.append(proxy)
