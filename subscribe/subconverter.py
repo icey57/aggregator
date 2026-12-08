@@ -7,30 +7,12 @@ import os
 from threading import Lock
 
 import utils
+from config.models import CONVERT_TARGETS
 from logger import logger
 
 PATH = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 
 FILE_LOCK = Lock()
-
-CONVERT_TARGETS = [
-    "clash",
-    "v2ray",
-    "singbox",
-    "mixed",
-    "clashr",
-    "quan",
-    "quanx",
-    "loon",
-    "ss",
-    "sssub",
-    "ssd",
-    "ssr",
-    "surfboard",
-    "surge",
-    # "surge&ver=2",
-    # "surge&ver=3",
-]
 
 
 def get_filename(target: str) -> str:
@@ -103,7 +85,7 @@ def generate_conf(
             lines.extend(["emoji=false", "add_emoji=false"])
 
         if ignore_exclude:
-            lines.append("exclude=流量|过期|剩余|时间|Expire|Traffic")
+            lines.append("exclude=[到过]期|Expire|Traffic|剩余流量|时间|官网|产品|联系")
 
         lines.append("\n")
         content = "\n".join(lines)
