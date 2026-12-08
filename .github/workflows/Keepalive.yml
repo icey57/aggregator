@@ -1,0 +1,14 @@
+name: Keepalive
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 1 * *'   # 每月 1 号 00:00 UTC 自动运行一次
+
+jobs:
+  keep_alive:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write     # 必须开启此权限，否则无法通过 API 激活工作流
+    steps:
+      - uses: liskin/gh-workflow-keepalive@v1
