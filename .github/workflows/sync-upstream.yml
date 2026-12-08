@@ -1,0 +1,48 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/wzdnzd/aggregator.git
+          git fetch upstream main
+
+          if git merge --no-edit upstream/main; then
+            git push origin main
+            echo "已同步上游"
+            exit 0
+          fi
+
+          echo "出现冲突，尝试保留自定义的 cron 行"
+          git checkout --ours -- .github/workflows/collect.yaml
+          git add .github/workflows/collect.yaml
+
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "::error::除 collect.yaml 外还有其他文件冲突，需要人工处理"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+
+          git commit -m "chore: merge upstream and keep custom cron"
+          git push origin main
+          echo "已同步上游，并保留了自定义 cron"
